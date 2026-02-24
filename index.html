@@ -1,0 +1,596 @@
+import React, { useState, useMemo } from 'react';
+import { 
+  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer, 
+  PieChart, Pie, Cell 
+} from 'recharts';
+import { 
+  Upload, DollarSign, ArrowUpRight, ArrowDownRight, 
+  Activity, Calendar, FileText, CreditCard, RefreshCw, Filter
+} from 'lucide-react';
+
+// Using a lighter, pastel color palette (Tailwind 400 series)
+const COLORS = ['#60a5fa', '#34d399', '#fbbf24', '#f87171', '#a78bfa', '#f472b6', '#2dd4bf', '#fb923c', '#94a3b8'];
+
+export default function App() {
+  const [rawData, setRawData] = useState([]);
+  const [selectedMonth, setSelectedMonth] = useState('All');
+  const [selectedCategories, setSelectedCategories] = useState([]);
+  const [showCategoryMenu, setShowCategoryMenu] = useState(false);
+  const [selectedAccount, setSelectedAccount] = useState('All');
+  const [isDragging, setIsDragging] = useState(false);
+
+  // --- CSV Parser ---
+  const processCSV = (text) => {
+    const lines = text.trim().split('\n');
+    const parsedData = [];
+    
+    // Check if the first row is a header by testing the numeric columns
+    let startIdx = 0;
+    if (lines.length > 0) {
+      const firstRowParts = lines[0].split(',');
+      if (firstRowParts.length >= 6 && isNaN(parseFloat(firstRowParts[firstRowParts.length - 2]))) {
+        startIdx = 1; // Skip header
+      }
+    }
+
+    const monthsMap = { 'Jan':0, 'Feb':1, 'Mar':2, 'Apr':3, 'May':4, 'Jun':5, 'Jul':6, 'Aug':7, 'Sep':8, 'Oct':9, 'Nov':10, 'Dec':11 };
+
+    for (let i = startIdx; i < lines.length; i++) {
+      const line = lines[i];
+      if (!line.trim()) continue;
+      
+      const parts = line.split(',');
+      if (parts.length < 6) continue;
+
+      // Robust extraction: allows commas in 'transaction detail' by taking everything between col 1 and N-3
+      const account = parts[0].trim();
+      const dateStr = parts[1].trim();
+      
+      // Normalize category casing (e.g., "food", "Food ", "FOOD" all become "Food")
+      const rawCategory = parts[parts.length - 1].trim();
+      const category = rawCategory
+        .toLowerCase()
+        .split(/\s+/)
+        .map(word => word.charAt(0).toUpperCase() + word.slice(1))
+        .join(' ');
+
+      const income = parseFloat(parts[parts.length - 2]) || 0; // "Debit" column (Money In)
+      const expense = parseFloat(parts[parts.length - 3]) || 0; // "Credit" column (Money Out)
+      const detail = parts.slice(2, parts.length - 3).join(',').trim();
+
+      // Parse Date (Format: D-MMM-YY, e.g., 1-Jan-26)
+      const dateParts = dateStr.split('-');
+      let dateObj = new Date();
+      let monthYear = 'Unknown';
+      let monthName = 'Unknown';
+      let sortKey = '0000-00';
+
+      if (dateParts.length === 3) {
+        const day = parseInt(dateParts[0]);
+        const month = monthsMap[dateParts[1]];
+        const year = 2000 + parseInt(dateParts[2]);
+        dateObj = new Date(year, month, day);
+        monthYear = `${year}-${String(month + 1).padStart(2, '0')}`;
+        monthName = `${dateParts[1]} 20${dateParts[2]}`;
+        sortKey = monthYear;
+      }
+
+      parsedData.push({
+        id: i,
+        account,
+        dateStr,
+        dateObj,
+        monthYear,
+        monthName,
+        sortKey,
+        detail,
+        expense,
+        income,
+        category
+      });
+    }
+
+    // Sort chronologically
+    parsedData.sort((a, b) => a.dateObj - b.dateObj);
+    setRawData(parsedData);
+    setSelectedMonth('All');
+    setSelectedAccount('All');
+    
+    // Default to selecting all categories EXCEPT Bank Transfer, Invest Transfer, Cc Payment, and Cash Withdrawal to avoid skewing initial expense metrics
+    const uniqueCategories = [...new Set(parsedData.map(d => d.category))].filter(Boolean).sort();
+    setSelectedCategories(uniqueCategories.filter(c => 
+      c !== 'Bank Transfer' && 
+      c !== 'Invest Transfer' && 
+      c !== 'Cc Payment' &&
+      c !== 'Cash Withdrawal'
+    ));
+  };
+
+  // --- Handlers ---
+  const handleFileUpload = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (event) => processCSV(event.target.result);
+    reader.readAsText(file);
+  };
+
+  const onDrop = (e) => {
+    e.preventDefault();
+    setIsDragging(false);
+    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
+      const file = e.dataTransfer.files[0];
+      const reader = new FileReader();
+      reader.onload = (event) => processCSV(event.target.result);
+      reader.readAsText(file);
+    }
+  };
+
+  const resetData = () => {
+    setRawData([]);
+    setSelectedMonth('All');
+    setSelectedCategories([]);
+    setSelectedAccount('All');
+  };
+
+  // --- Data Transformations (Memoized for performance) ---
+  const { filteredData, monthOptions, categoryOptions, accountOptions, summary, monthlyChartData, categoryChartData, incomeCategoryChartData } = useMemo(() => {
+    const mOptions = [...new Set(rawData.map(d => d.sortKey))].sort().map(key => {
+      const record = rawData.find(d => d.sortKey === key);
+      return { value: key, label: record.monthName };
+    });
+    const cOptions = [...new Set(rawData.map(d => d.category))].filter(Boolean).sort();
+    const aOptions = [...new Set(rawData.map(d => d.account))].filter(Boolean).sort();
+
+    const filtered = rawData.filter(d => {
+      const matchMonth = selectedMonth === 'All' || d.sortKey === selectedMonth;
+      const matchCategory = selectedCategories.includes(d.category);
+      const matchAccount = selectedAccount === 'All' || d.account === selectedAccount;
+      return matchMonth && matchCategory && matchAccount;
+    });
+
+    // Summary KPIs
+    const totalExpense = filtered.reduce((sum, item) => sum + item.expense, 0);
+    const totalIncome = filtered.reduce((sum, item) => sum + item.income, 0);
+    const net = totalIncome - totalExpense;
+
+    // Monthly Chart Data (Bar Chart) - Respects Category & Account, but shows trend over ALL months
+    const monthlyMap = {};
+    rawData.forEach(item => {
+      const matchCategory = selectedCategories.includes(item.category);
+      const matchAccount = selectedAccount === 'All' || item.account === selectedAccount;
+      
+      if (matchCategory && matchAccount) {
+        if (!monthlyMap[item.sortKey]) {
+          monthlyMap[item.sortKey] = { name: item.monthName, Expense: 0, Income: 0, sortKey: item.sortKey };
+        }
+        monthlyMap[item.sortKey].Expense += item.expense;
+        monthlyMap[item.sortKey].Income += item.income;
+      }
+    });
+    const monthlyChart = Object.values(monthlyMap).sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+
+    // Category Chart Data (Bar Chart - Net Expenses & Net Income)
+    const categoryMap = {};
+    const incomeMap = {};
+    filtered.forEach(item => {
+      // Calculate net spend by subtracting any income/refunds in this category from the expenses
+      const netSpend = item.expense - item.income;
+      categoryMap[item.category] = (categoryMap[item.category] || 0) + netSpend;
+
+      // Calculate net income for the income chart
+      const netIncome = item.income - item.expense;
+      incomeMap[item.category] = (incomeMap[item.category] || 0) + netIncome;
+    });
+    
+    const categoryChart = Object.entries(categoryMap)
+      .filter(([name, value]) => value > 0) // Only show categories where the net amount is a spend (>0)
+      .map(([name, value]) => ({ name, value: Number(value.toFixed(2)) })) // Fix JavaScript floating point math issues
+      .sort((a, b) => b.value - a.value);
+
+    const incomeCategoryChart = Object.entries(incomeMap)
+      .filter(([name, value]) => value > 0) // Only show categories where the net amount is an income (>0)
+      .map(([name, value]) => ({ name, value: Number(value.toFixed(2)) }))
+      .sort((a, b) => b.value - a.value);
+
+    return {
+      filteredData: filtered,
+      monthOptions: mOptions,
+      categoryOptions: cOptions,
+      accountOptions: aOptions,
+      summary: { totalExpense, totalIncome, net },
+      monthlyChartData: monthlyChart,
+      categoryChartData: categoryChart,
+      incomeCategoryChartData: incomeCategoryChart
+    };
+  }, [rawData, selectedMonth, selectedCategories, selectedAccount]);
+
+  // --- Handlers for Category Checkboxes ---
+  const toggleCategory = (cat) => {
+    setSelectedCategories(prev => 
+      prev.includes(cat) ? prev.filter(c => c !== cat) : [...prev, cat]
+    );
+  };
+
+  const toggleAllCategories = () => {
+    if (selectedCategories.length === categoryOptions.length) {
+      setSelectedCategories([]);
+    } else {
+      setSelectedCategories(categoryOptions);
+    }
+  };
+
+  // --- Utilities ---
+  const formatCurrency = (val) => new Intl.NumberFormat('en-SG', { style: 'currency', currency: 'SGD' }).format(val);
+
+  // --- UI Components ---
+  if (rawData.length === 0) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6 text-slate-800 font-sans">
+        <div 
+          className={`max-w-xl w-full bg-white rounded-2xl shadow-xl p-10 text-center border-2 border-dashed transition-all ${
+            isDragging ? 'border-blue-500 bg-blue-50' : 'border-slate-200 hover:border-blue-300'
+          }`}
+          onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={onDrop}
+        >
+          <div className="mx-auto w-20 h-20 bg-blue-100 rounded-full flex items-center justify-center mb-6">
+            <Upload className="w-10 h-10 text-blue-600" />
+          </div>
+          <h1 className="text-3xl font-bold text-slate-900 mb-4">Budget Dashboard</h1>
+          <p className="text-slate-500 mb-8 leading-relaxed">
+            Upload your transaction CSV or text file to visualize your spending patterns.<br/>
+            Drag and drop your file here, or click to browse.
+          </p>
+          
+          <div className="relative inline-block overflow-hidden">
+            <button className="bg-blue-600 hover:bg-blue-700 text-white font-semibold py-3 px-8 rounded-full transition-colors flex items-center gap-2">
+              <FileText className="w-5 h-5" />
+              Select File
+            </button>
+            <input 
+              type="file" 
+              accept=".csv,.txt"
+              className="absolute inset-0 opacity-0 cursor-pointer"
+              onChange={handleFileUpload}
+            />
+          </div>
+
+          <div className="mt-8 text-xs text-slate-400 bg-slate-50 rounded-lg p-4 text-left">
+            <p className="font-semibold mb-2">Expected format:</p>
+            <code className="block bg-slate-100 p-2 rounded border border-slate-200">
+              bank account, date, transaction detail, credit, debit, spend category
+            </code>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-800 font-sans pb-12">
+      {/* Header Bar */}
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-10 shadow-sm">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Activity className="w-6 h-6 text-blue-600" />
+            <h1 className="text-xl font-bold text-slate-900">Budget Insight</h1>
+          </div>
+          
+          <div className="flex items-center gap-4">
+            <button 
+              onClick={resetData}
+              className="p-2 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-colors tooltip flex items-center gap-2 text-sm font-medium"
+              title="Upload new file"
+            >
+              <RefreshCw className="w-5 h-5" />
+              <span className="hidden sm:inline">Upload New</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-8 space-y-8">
+        
+        {/* Filters Bar */}
+        <div className="bg-white rounded-2xl p-5 shadow-sm border border-slate-100 flex flex-wrap gap-4 items-center">
+          <div className="flex items-center gap-2 text-slate-500 font-medium mr-2">
+            <Filter className="w-5 h-5 text-blue-500" /> Filters:
+          </div>
+          
+          <div className="relative">
+            <select 
+              value={selectedMonth} 
+              onChange={(e) => setSelectedMonth(e.target.value)}
+              className="appearance-none bg-slate-50 border border-slate-200 text-slate-700 py-2 pl-4 pr-10 rounded-lg font-medium focus:ring-2 focus:ring-blue-500 outline-none cursor-pointer hover:bg-slate-100 transition-colors"
+            >
+              <option value="All">All Months</option>
+              {monthOptions.map(opt => (
+                <option key={opt.value} value={opt.value}>{opt.label}</option>
+              ))}
+            </select>
+            <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center px-3 text-slate-400">
+              <svg className="fill-current h-4 w-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="M9.293 12.95l.707.707L15.657 8l-1.414-1.414L10 10.828 5.757 6.586 4.343 8z"/></svg>
+            </div>
+          </div>
+
+          <div className="relative">
+            <button 
+              onClick={() => setShowCategoryMenu(!showCategoryMenu)}
+              className="flex items-center justify-between w-full min-w-[180px] bg-slate-50 border border-slate-200 text-slate-700 py-2 pl-4 pr-3 rounded-lg font-medium focus:ring-2 focus:ring-blue-500 outline-none hover:bg-slate-100 transition-colors"
+            >
+              <span className="truncate">
+                {selectedCategories.length === categoryOptions.length 
+                  ? 'All Categories' 
+                  : `${selectedCategories.length} Categories`}
+              </span>
+              <svg className="fill-current h-4 w-4 text-slate-400 ml-2" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="M9.293 12.95l.707.707L15.657 8l-1.414-1.414L10 10.828 5.757 6.586 4.343 8z"/></svg>
+            </button>
+
+            {showCategoryMenu && (
+              <>
+                <div 
+                  className="fixed inset-0 z-10"
+                  onClick={() => setShowCategoryMenu(false)}
+                ></div>
+                <div className="absolute z-20 mt-2 w-64 bg-white border border-slate-200 rounded-xl shadow-lg max-h-72 overflow-y-auto">
+                  <div className="p-2 border-b border-slate-100 sticky top-0 bg-white z-10">
+                    <label className="flex items-center px-2 py-2 hover:bg-slate-50 rounded cursor-pointer transition-colors">
+                      <input 
+                        type="checkbox" 
+                        className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 mr-3 w-4 h-4 cursor-pointer"
+                        checked={selectedCategories.length === categoryOptions.length && categoryOptions.length > 0}
+                        onChange={toggleAllCategories}
+                      />
+                      <span className="text-sm font-semibold text-slate-700">Select All</span>
+                    </label>
+                  </div>
+                  <div className="p-2">
+                    {categoryOptions.map(c => (
+                      <label key={c} className="flex items-center px-2 py-2 hover:bg-slate-50 rounded cursor-pointer transition-colors">
+                        <input 
+                          type="checkbox" 
+                          className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 mr-3 w-4 h-4 cursor-pointer"
+                          checked={selectedCategories.includes(c)}
+                          onChange={() => toggleCategory(c)}
+                        />
+                        <span className="text-sm text-slate-600 truncate" title={c}>{c}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+
+          <div className="relative">
+            <select 
+              value={selectedAccount} 
+              onChange={(e) => setSelectedAccount(e.target.value)}
+              className="appearance-none bg-slate-50 border border-slate-200 text-slate-700 py-2 pl-4 pr-10 rounded-lg font-medium focus:ring-2 focus:ring-blue-500 outline-none cursor-pointer hover:bg-slate-100 transition-colors min-w-[160px]"
+            >
+              <option value="All">All Accounts</option>
+              {accountOptions.map(a => (
+                <option key={a} value={a}>{a}</option>
+              ))}
+            </select>
+            <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center px-3 text-slate-400">
+              <svg className="fill-current h-4 w-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="M9.293 12.95l.707.707L15.657 8l-1.414-1.414L10 10.828 5.757 6.586 4.343 8z"/></svg>
+            </div>
+          </div>
+        </div>
+
+        {/* KPI Summary Cards */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+          <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100 flex items-start justify-between">
+            <div>
+              <p className="text-sm font-medium text-slate-500 mb-1">Total Spending</p>
+              <h2 className="text-3xl font-bold text-slate-900">{formatCurrency(summary.totalExpense)}</h2>
+            </div>
+            <div className="w-12 h-12 bg-red-100 text-red-600 rounded-full flex items-center justify-center">
+              <ArrowDownRight className="w-6 h-6" />
+            </div>
+          </div>
+
+          <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100 flex items-start justify-between">
+            <div>
+              <p className="text-sm font-medium text-slate-500 mb-1">Total Income</p>
+              <h2 className="text-3xl font-bold text-slate-900">{formatCurrency(summary.totalIncome)}</h2>
+            </div>
+            <div className="w-12 h-12 bg-green-100 text-green-600 rounded-full flex items-center justify-center">
+              <ArrowUpRight className="w-6 h-6" />
+            </div>
+          </div>
+
+          <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100 flex items-start justify-between">
+            <div>
+              <p className="text-sm font-medium text-slate-500 mb-1">Net Flow</p>
+              <h2 className={`text-3xl font-bold ${summary.net >= 0 ? 'text-blue-600' : 'text-red-600'}`}>
+                {summary.net > 0 ? '+' : ''}{formatCurrency(summary.net)}
+              </h2>
+            </div>
+            <div className={`w-12 h-12 rounded-full flex items-center justify-center ${summary.net >= 0 ? 'bg-blue-100 text-blue-600' : 'bg-slate-100 text-slate-600'}`}>
+              <DollarSign className="w-6 h-6" />
+            </div>
+          </div>
+        </div>
+
+        {/* Charts Row */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+          
+          {/* Month to Month Comparison */}
+          <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100 lg:col-span-2">
+            <h3 className="text-lg font-bold text-slate-900 mb-6 flex items-center gap-2">
+              <Calendar className="w-5 h-5 text-blue-500" /> Month-to-Month Trend
+            </h3>
+            <div className="h-72 w-full">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={monthlyChartData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
+                  <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
+                  <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fill: '#64748b', fontSize: 12 }} dy={10} />
+                  <YAxis axisLine={false} tickLine={false} tick={{ fill: '#64748b', fontSize: 12 }} tickFormatter={(val) => `$${val}`} />
+                  <Tooltip 
+                    cursor={{ fill: '#f8fafc' }}
+                    contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }}
+                    formatter={(value) => formatCurrency(value)}
+                  />
+                  <Legend iconType="circle" wrapperStyle={{ paddingTop: '20px' }} />
+                  {/* Updated Income/Expense bars to match the lighter palette */}
+                  <Bar dataKey="Income" fill="#34d399" radius={[4, 4, 0, 0]} maxBarSize={50} />
+                  <Bar dataKey="Expense" fill="#f87171" radius={[4, 4, 0, 0]} maxBarSize={50} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+
+          {/* Spend by Category Bar Chart */}
+          <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100">
+            <div className="flex items-start justify-between mb-4">
+              <div>
+                <h3 className="text-lg font-bold text-slate-900 mb-1 flex items-center gap-2">
+                  <CreditCard className="w-5 h-5 text-blue-500" /> Spend by Category
+                </h3>
+                <p className="text-xs text-slate-400">(Excludes internal bank transfers)</p>
+              </div>
+              <div className="text-right">
+                <p className="text-[10px] text-slate-500 font-bold uppercase tracking-wider mb-0.5">Total</p>
+                <p className="text-lg font-bold text-slate-900">
+                  {formatCurrency(categoryChartData.reduce((sum, item) => sum + item.value, 0))}
+                </p>
+              </div>
+            </div>
+            
+            {categoryChartData.length > 0 ? (
+              <div className="w-full relative" style={{ height: Math.max(320, categoryChartData.length * 40) }}>
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={categoryChartData} layout="vertical" margin={{ top: 10, right: 20, left: 40, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" horizontal={false} vertical={true} stroke="#e2e8f0" />
+                    <XAxis type="number" axisLine={false} tickLine={false} tick={{ fill: '#64748b', fontSize: 12 }} tickFormatter={(val) => `$${val}`} />
+                    <YAxis dataKey="name" type="category" axisLine={false} tickLine={false} tick={{ fill: '#334155', fontSize: 12, fontWeight: 500 }} width={80} />
+                    <Tooltip 
+                      cursor={{ fill: '#f8fafc' }}
+                      contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }}
+                      formatter={(value) => [formatCurrency(value), 'Net Spent']}
+                    />
+                    <Bar dataKey="value" radius={[0, 4, 4, 0]} maxBarSize={24}>
+                      {categoryChartData.map((entry, index) => (
+                        <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            ) : (
+              <div className="h-80 w-full flex items-center justify-center text-slate-400 text-sm">
+                No spend data available
+              </div>
+            )}
+          </div>
+
+          {/* Income by Category Bar Chart */}
+          <div className="bg-white rounded-2xl p-6 shadow-sm border border-slate-100">
+            <div className="flex items-start justify-between mb-4">
+              <div>
+                <h3 className="text-lg font-bold text-slate-900 mb-1 flex items-center gap-2">
+                  <ArrowUpRight className="w-5 h-5 text-green-500" /> Income by Category
+                </h3>
+                <p className="text-xs text-slate-400">(Excludes internal bank transfers)</p>
+              </div>
+              <div className="text-right">
+                <p className="text-[10px] text-slate-500 font-bold uppercase tracking-wider mb-0.5">Total</p>
+                <p className="text-lg font-bold text-slate-900">
+                  {formatCurrency(incomeCategoryChartData.reduce((sum, item) => sum + item.value, 0))}
+                </p>
+              </div>
+            </div>
+            
+            {incomeCategoryChartData.length > 0 ? (
+              <div className="w-full relative" style={{ height: Math.max(320, incomeCategoryChartData.length * 40) }}>
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={incomeCategoryChartData} layout="vertical" margin={{ top: 10, right: 20, left: 40, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" horizontal={false} vertical={true} stroke="#e2e8f0" />
+                    <XAxis type="number" axisLine={false} tickLine={false} tick={{ fill: '#64748b', fontSize: 12 }} tickFormatter={(val) => `$${val}`} />
+                    <YAxis dataKey="name" type="category" axisLine={false} tickLine={false} tick={{ fill: '#334155', fontSize: 12, fontWeight: 500 }} width={80} />
+                    <Tooltip 
+                      cursor={{ fill: '#f8fafc' }}
+                      contentStyle={{ borderRadius: '12px', border: 'none', boxShadow: '0 4px 6px -1px rgb(0 0 0 / 0.1)' }}
+                      formatter={(value) => [formatCurrency(value), 'Net Income']}
+                    />
+                    <Bar dataKey="value" radius={[0, 4, 4, 0]} maxBarSize={24}>
+                      {incomeCategoryChartData.map((entry, index) => (
+                        <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            ) : (
+              <div className="h-80 w-full flex items-center justify-center text-slate-400 text-sm">
+                No income data available
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Transactions Table */}
+        <div className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
+          <div className="p-6 border-b border-slate-100 flex items-center justify-between">
+            <h3 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+              <FileText className="w-5 h-5 text-blue-500" /> Recent Transactions
+            </h3>
+            <span className="text-sm text-slate-500">{filteredData.length} records</span>
+          </div>
+          
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm whitespace-nowrap">
+              <thead className="bg-slate-50 text-slate-500">
+                <tr>
+                  <th className="px-6 py-4 font-medium">Date</th>
+                  <th className="px-6 py-4 font-medium">Account</th>
+                  <th className="px-6 py-4 font-medium">Category</th>
+                  <th className="px-6 py-4 font-medium w-full">Detail</th>
+                  <th className="px-6 py-4 font-medium text-right">Amount</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 text-slate-700">
+                {filteredData.slice(0, 100).map((row) => ( // Capping at 100 for performance/viewability
+                  <tr key={row.id} className="hover:bg-slate-50 transition-colors">
+                    <td className="px-6 py-4">{row.dateStr}</td>
+                    <td className="px-6 py-4">
+                      <span className="inline-flex items-center px-2 py-1 rounded-md bg-slate-100 text-xs font-medium text-slate-600">
+                        {row.account}
+                      </span>
+                    </td>
+                    <td className="px-6 py-4">{row.category}</td>
+                    <td className="px-6 py-4 whitespace-normal min-w-[200px] text-slate-600">
+                      {row.detail}
+                    </td>
+                    <td className="px-6 py-4 text-right font-medium">
+                      {row.expense > 0 ? (
+                        <span className="text-red-600">-{formatCurrency(row.expense)}</span>
+                      ) : (
+                        <span className="text-green-600">+{formatCurrency(row.income)}</span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {filteredData.length > 100 && (
+              <div className="p-4 text-center text-sm text-slate-500 bg-slate-50">
+                Showing 100 most recent transactions.
+              </div>
+            )}
+            {filteredData.length === 0 && (
+              <div className="p-8 text-center text-slate-500">
+                No transactions found for this period.
+              </div>
+            )}
+          </div>
+        </div>
+
+      </main>
+    </div>
+  );
+}
